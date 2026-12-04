@@ -55,14 +55,18 @@ class DeviceIdentity:
     serial_number: str
     usb_bus: int | None = None
     usb_address: int | None = None
+    usb_location: str | None = None
 
     def __hash__(self):
-        return hash(self.serial_number)
+        return hash((self.serial_number, self.usb_location))
 
     def __eq__(self, other):
         if not isinstance(other, DeviceIdentity):
             return False
-        return self.serial_number == other.serial_number
+        return (
+            self.serial_number == other.serial_number
+            and self.usb_location == other.usb_location
+        )
 
     def __str__(self):
         return f"FlatSat:{self.serial_number[:8]}"
@@ -152,17 +156,44 @@ def _extract_serial_number(hwid: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _extract_usb_location(port) -> str | None:
+    """Extract the physical USB device location prefix without interface suffix.
+
+    Handles all pyserial platform formats:
+        Linux   - '1-1:1.0' -> '1-1'
+        macOS   - '1-1' or '20-1.2' -> '1-1' / '20-1.2' (no ':' suffix)
+        Windows - '1-2:x.4' (from port.location or HWID LOCATION=...) -> '1-2'
+    """
+    location = getattr(port, "location", None)
+    if isinstance(location, str) and location.strip():
+        prefix = location.split(":", 1)[0].strip()
+        if prefix:
+            return prefix
+
+    hwid = getattr(port, "hwid", None)
+    if isinstance(hwid, str) and hwid:
+        m_loc = re.search(r"LOCATION=([^\s:]+)", hwid, re.IGNORECASE)
+        if m_loc:
+            prefix = m_loc.group(1).strip()
+            if prefix:
+                return prefix
+
+    return None
+
+
 def _group_ports_by_device(cat_ports: list) -> dict[str, list]:
     """Group pyserial ListPortInfo entries by physical device.
 
     Key priority (mirrors catnip _group_ports_by_device):
         1. SER= serial number from HWID string.
         2. port.serial_number attribute.
-        3. USB location *prefix* (bus-hub.port part before the first ':').
-           Using only the prefix is critical — the interface index after ':'
-           differs per port, so using the full string creates one group per port.
+        3. Physical USB location prefix (works with or without ':config.intf').
+
+    If two physical boards report the exact same USB serial number (e.g. RP2040
+    boards whose IS25LP032D flash UID was truncated to 8 bytes) on different USB
+    locations, they are split by location and disambiguated as '<serial>@<loc>'.
     """
-    groups: dict[str, list] = {}
+    raw_groups: dict[str, list] = {}
 
     for port in cat_ports:
         key = "unknown"
@@ -176,20 +207,30 @@ def _group_ports_by_device(cat_ports: list) -> dict[str, list]:
         elif port.serial_number and isinstance(port.serial_number, str):
             key = port.serial_number
 
-        # Location fallback — only the prefix before ':' so all interfaces of
-        # the same device share the same key.
-        if key == "unknown" and port.location and isinstance(port.location, str) and ":" in port.location:
-            key = port.location.split(":")[0]
-        elif key == "unknown" and port.hwid and isinstance(port.hwid, str):
-            m_loc = re.search(r"LOCATION=(\S+?):", port.hwid, re.IGNORECASE)
-            if m_loc:
-                key = m_loc.group(1)
+        # Location fallback (handles both '1-1:1.0' on Linux/Windows and '1-1' on macOS)
+        if key == "unknown":
+            usb_loc = _extract_usb_location(port)
+            if usb_loc:
+                key = usb_loc
 
         # Last resort: unique per port (device won't be "complete" but won't crash)
         if key == "unknown":
             key = f"unknown-{port.device}"
 
-        groups.setdefault(str(key), []).append(port)
+        raw_groups.setdefault(str(key), []).append(port)
+
+    groups: dict[str, list] = {}
+    for key, ports in raw_groups.items():
+        distinct_locs = {
+            loc for p in ports if (loc := _extract_usb_location(p)) is not None
+        }
+        if len(distinct_locs) > 1:
+            for port in ports:
+                loc = _extract_usb_location(port)
+                sub_key = f"{key}@{loc}" if loc else f"{key}@unknown-{port.device}"
+                groups.setdefault(sub_key, []).append(port)
+        else:
+            groups[key] = ports
 
     return groups
 
@@ -297,9 +338,13 @@ def discover_devices() -> list[DiscoveredDevice]:
 
     for _key, ports in sorted(groups.items()):
         ports.sort(key=_port_sort_key)
-        identity = DeviceIdentity(serial_number=_key)
+        usb_loc = next(
+            (loc for p in ports if (loc := _extract_usb_location(p)) is not None),
+            None,
+        )
+        identity = DeviceIdentity(serial_number=_key, usb_location=usb_loc)
         endpoint_map = _map_endpoints(ports)
-        # Normalize COM port paths for Windows (COM10+ → \\.\ prefix)
+        # Normalize COM port paths for Windows (COM10+ -> \\.\ prefix)
         normalized_map = {k: _normalize_port_path(v) for k, v in endpoint_map.items()}
         devices.append(DiscoveredDevice(identity=identity, ports=normalized_map))
 
