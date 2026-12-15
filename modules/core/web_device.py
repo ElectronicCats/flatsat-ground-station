@@ -18,9 +18,11 @@ without extra dependencies.
 
 from __future__ import annotations
 
+import collections
 import http.cookiejar
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +30,11 @@ import urllib.request
 DEFAULT_URL = "http://127.0.0.1:5000"
 DEFAULT_USER = os.environ.get("FLATSAT_USER", "admin")
 DEFAULT_PASSWORD = os.environ.get("FLATSAT_PASS", "password")
+
+# How often read_line_from_radio asks the webapp for new telemetry rows, and
+# how many rows each request returns (newest first).
+TELEMETRY_POLL_INTERVAL = 0.25
+TELEMETRY_BATCH = 50
 
 
 class WebDeviceError(RuntimeError):
@@ -44,7 +51,8 @@ class WebDevice:
         self.has_radio1 = True
         self.active_radio = 0
         self._connected = False
-        self._last_row_id = 0
+        self._last_row_id: int | None = None  # None until the baseline is taken
+        self._pending: collections.deque = collections.deque()
 
         self._jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self._jar))
@@ -121,6 +129,9 @@ class WebDevice:
 
         # The protected endpoints need a session; the public ones do not.
         self._login()
+        # Telemetry already stored is history: only frames that arrive from
+        # now on count as received.
+        self._poll_telemetry()
         return {"shell": True, "web": self.base_url, "status": status}
 
     def disconnect(self) -> None:
@@ -169,27 +180,49 @@ class WebDevice:
         return None
 
     def read_line_from_radio(self, radio_idx: int = 0, timeout: float = 1.0) -> str | None:
-        """Return the newest frame the webapp received, in the CLI's format.
+        """Return the next frame the webapp received, in the CLI's format.
 
         The webapp already decodes everything, so the CLI just re-serialises
         it as the ``RX: <hex> | RSSI: <rssi> | SNR: <snr>`` line the radio
-        would have printed.
+        would have printed. Frames come out oldest first and each one once;
+        rows stored before connect() are skipped. Waits up to ``timeout``
+        seconds for a new frame, polling every TELEMETRY_POLL_INTERVAL.
         """
-        rows = self._request("GET", "/api/telemetry?limit=20")
-        if not isinstance(rows, list) or not rows:
-            return None
+        deadline = time.monotonic() + max(timeout, 0.0)
+        while True:
+            while self._pending:
+                line = self._format_row(self._pending.popleft())
+                if line:
+                    return line
+            self._poll_telemetry()
+            if self._pending:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(TELEMETRY_POLL_INTERVAL, remaining))
 
-        newest = rows[0]
-        row_id = newest.get("id", 0)
-        if row_id == self._last_row_id:
-            return None
-        self._last_row_id = row_id
+    def _poll_telemetry(self) -> None:
+        """Queue the rows newer than the last one seen (the first call only sets the baseline)."""
+        rows = self._request("GET", f"/api/telemetry?limit={TELEMETRY_BATCH}")
+        if not isinstance(rows, list):
+            return
+        rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("id"), int)]
+        if self._last_row_id is None:
+            self._last_row_id = max((r["id"] for r in rows), default=0)
+            return
+        fresh = sorted((r for r in rows if r["id"] > self._last_row_id), key=lambda r: r["id"])
+        if fresh:
+            self._last_row_id = fresh[-1]["id"]
+            self._pending.extend(fresh)
 
-        raw_hex = newest.get("raw_hex") or ""
+    @staticmethod
+    def _format_row(row: dict) -> str | None:
+        raw_hex = row.get("raw_hex") or ""
         if not raw_hex:
             return None
-        rssi = newest.get("rssi")
-        snr = newest.get("snr")
+        rssi = row.get("rssi")
+        snr = row.get("snr")
         rssi_txt = str(rssi) if rssi is not None else "0"
         snr_txt = str(snr) if snr is not None else "0"
         return f"RX: {raw_hex} | RSSI: {rssi_txt} | SNR: {snr_txt}"
@@ -219,9 +252,20 @@ class WebDevice:
         local = info.get("local") or {}
         satellite = info.get("satellite") or {}
 
+        # Answer in the firmware's own shell format ("key: value"), because the
+        # CLI feeds these strings to modules/core/shell_parser.py exactly as if
+        # they came from the serial console. A bare value ("2") parses as 0.
         if what == "fw_version":
             version = local.get("fw_version") or info.get("fw_version") or "unknown"
-            return f"FW: {version} (sha {local.get('git_sha', '?')})"
+            lines = [f"FW: {version}"]
+            git_sha = local.get("git_sha") or info.get("git_sha")
+            if git_sha:
+                dirty = local.get("git_dirty", info.get("git_dirty"))
+                lines.append(f"Git: {git_sha} ({'dirty' if dirty else 'clean'})")
+            build_date = local.get("build_date") or info.get("build_date")
+            if build_date:
+                lines.append(f"Built: {build_date}")
+            return "\n".join(lines)
         if what == "status":
             lines = [
                 f"Mode: {info.get('mode', 'unknown')}",
@@ -235,13 +279,30 @@ class WebDevice:
                 lines.append(f"Uptime: {satellite.get('uptime', '?')}")
             return "\n".join(lines)
         if what == "mode":
-            return str(info.get("mode", "unknown"))
+            mode = info.get("mode")
+            return f"role: {mode}" if mode else None
         if what == "flight":
-            return str(info.get("flight", "unknown"))
+            flight = info.get("flight")
+            if not flight:
+                return None
+            lines = [f"flight: {flight}"]
+            for key, label, unit in (
+                ("battery_mv", "battery", " mV"),
+                ("tm_rate", "tm_rate", " sec"),
+                ("uptime", "uptime", " sec"),
+                ("tc_count", "tc_count", ""),
+                ("error_count", "error_count", ""),
+            ):
+                value = local.get(key, info.get(key))
+                if value is not None:
+                    lines.append(f"{label}: {value}{unit}")
+            return "\n".join(lines)
         if what == "difficulty":
-            return str(info.get("difficulty", 0))
+            level = info.get("difficulty")
+            return f"difficulty: {level}" if isinstance(level, int) else None
         if what == "sc_id":
-            return str(info.get("sc_id", "?"))
+            sc_id = info.get("sc_id")
+            return f"spacecraft_id: 0x{sc_id:02X}" if isinstance(sc_id, int) else None
         return None
 
     def _sensors_text(self) -> str | None:
