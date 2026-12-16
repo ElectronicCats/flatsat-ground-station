@@ -165,7 +165,7 @@ def create_app(config_class=Config, db_path=None):
 
         if app.config["CTF_LEVEL"] == 1:
             # VULNERABLE: string concatenation (GS-01) - Easy mode
-            query = f"SELECT * FROM telemetry WHERE raw_hex LIKE '%{search}%' LIMIT {limit}"
+            query = f"SELECT * FROM telemetry WHERE raw_hex LIKE '%{search}%' ORDER BY id DESC LIMIT {limit}"
             try:
                 rows = db.execute(query).fetchall()
                 return [dict(row) for row in rows]
@@ -173,7 +173,7 @@ def create_app(config_class=Config, db_path=None):
                 return {"error": str(e)}, 500
         else:
             # SECURE: parameterized query - Medium/Hard mode
-            query = "SELECT * FROM telemetry WHERE raw_hex LIKE ? LIMIT ?"
+            query = "SELECT * FROM telemetry WHERE raw_hex LIKE ? ORDER BY id DESC LIMIT ?"
             rows = db.execute(query, (f"%{search}%", limit)).fetchall()
             return [dict(row) for row in rows]
 
